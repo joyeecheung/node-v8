@@ -140,11 +140,7 @@ void Builtins::Generate_DeoptimizationEntry_LazyAfterFastCall(
   // trigger stack unwinding.
   Label no_exception;
   Register scratch = r4;
-  __ LoadU64(scratch,
-             __ ExternalReferenceAsOperand(
-                 ExternalReference::Create(IsolateAddressId::kExceptionAddress,
-                                           __ isolate()),
-                 scratch));
+  __ LoadU64(scratch, __ AsMemOperand(IsolateFieldId::kException));
   __ CompareRoot(scratch, RootIndex::kTheHoleValue);
 
   __ beq(&no_exception);
@@ -158,14 +154,12 @@ void Builtins::Generate_DeoptimizationEntry_LazyAfterFastCall(
   // We have to reset IsolateData::fast_c_call_caller_fp(), because otherwise
   // the  stack unwinder thinks that we are still within the fast C call.
   if (v8_flags.debug_code) {
-    __ LoadU64(scratch, __ ExternalReferenceAsOperand(
-                            IsolateFieldId::kFastCCallCallerFP));
+    __ LoadU64(scratch, __ AsMemOperand(IsolateFieldId::kFastCCallCallerFP));
     __ CmpU64(scratch, Operand::Zero(), r0);
     __ Assert(ne, AbortReason::kFastCallFallbackInvalid);
   }
   __ mov(scratch, Operand::Zero());
-  __ StoreU64(scratch, __ ExternalReferenceAsOperand(
-                           IsolateFieldId::kFastCCallCallerFP));
+  __ StoreU64(scratch, __ AsMemOperand(IsolateFieldId::kFastCCallCallerFP));
   __ CallRuntime(Runtime::FunctionId::kPropagateException);
   __ MultiPop(kCalleeSaveRegisters);
   __ MultiPopDoubles(kCalleeSaveFPRegisters);
@@ -881,20 +875,16 @@ void Generate_JSEntryVariant(MacroAssembler* masm, StackFrame::Type type,
   __ push(r0);
 
   __ mov(r0, Operand::Zero());
-  __ Move(ip, ExternalReference::Create(IsolateAddressId::kCEntryFPAddress,
-                                        masm->isolate()));
-  __ LoadU64(r3, MemOperand(ip));
-  __ StoreU64(r0, MemOperand(ip));
+  __ LoadU64(r3, __ AsMemOperand(IsolateFieldId::kCEntryFP));
+  __ StoreU64(r0, __ AsMemOperand(IsolateFieldId::kCEntryFP));
   __ push(r3);
 
-  __ LoadIsolateField(ip, IsolateFieldId::kFastCCallCallerFP);
-  __ LoadU64(r3, MemOperand(ip));
-  __ StoreU64(r0, MemOperand(ip));
+  __ LoadU64(r3, __ AsMemOperand(IsolateFieldId::kFastCCallCallerFP));
+  __ StoreU64(r0, __ AsMemOperand(IsolateFieldId::kFastCCallCallerFP));
   __ push(r3);
 
-  __ LoadIsolateField(ip, IsolateFieldId::kFastCCallCallerPC);
-  __ LoadU64(r3, MemOperand(ip));
-  __ StoreU64(r0, MemOperand(ip));
+  __ LoadU64(r3, __ AsMemOperand(IsolateFieldId::kFastCCallCallerPC));
+  __ StoreU64(r0, __ AsMemOperand(IsolateFieldId::kFastCCallCallerPC));
   __ push(r3);
 
   Register scratch = r9;
@@ -903,14 +893,10 @@ void Generate_JSEntryVariant(MacroAssembler* masm, StackFrame::Type type,
 
   // If this is the outermost JS call, set js_entry_sp value.
   Label non_outermost_js;
-  ExternalReference js_entry_sp =
-      ExternalReference::Create(IsolateAddressId::kJSEntrySPAddress,
-                                masm->isolate());
-  __ Move(r3, js_entry_sp);
-  __ LoadU64(scratch, MemOperand(r3));
+  __ LoadU64(scratch, __ AsMemOperand(IsolateFieldId::kJSEntrySP));
   __ cmpi(scratch, Operand::Zero());
   __ bne(&non_outermost_js);
-  __ StoreU64(fp, MemOperand(r3));
+  __ StoreU64(fp, __ AsMemOperand(IsolateFieldId::kJSEntrySP));
   __ mov(scratch, Operand(StackFrame::OUTERMOST_JSENTRY_FRAME));
   Label cont;
   __ b(&cont);
@@ -938,11 +924,9 @@ void Generate_JSEntryVariant(MacroAssembler* masm, StackFrame::Type type,
     // field in the JSEnv and return a failure sentinel.  Coming in here the
     // fp will be invalid because the PushStackHandler below sets it to 0 to
     // signal the existence of the JSEntry frame.
-    __ Move(scratch, ExternalReference::Create(
-                         IsolateAddressId::kExceptionAddress, masm->isolate()));
+    __ StoreU64(r3, __ AsMemOperand(IsolateFieldId::kException));
   }
 
-  __ StoreU64(r3, MemOperand(scratch));
   __ LoadRoot(r3, RootIndex::kException);
   __ b(&exit);
 
@@ -973,23 +957,18 @@ void Generate_JSEntryVariant(MacroAssembler* masm, StackFrame::Type type,
   __ cmpi(r8, Operand(StackFrame::OUTERMOST_JSENTRY_FRAME));
   __ bne(&non_outermost_js_2);
   __ mov(scratch, Operand::Zero());
-  __ Move(r8, js_entry_sp);
-  __ StoreU64(scratch, MemOperand(r8));
+  __ StoreU64(scratch, __ AsMemOperand(IsolateFieldId::kJSEntrySP));
   __ bind(&non_outermost_js_2);
 
   // Restore the top frame descriptors from the stack.
   __ pop(r6);
-  __ LoadIsolateField(scratch, IsolateFieldId::kFastCCallCallerPC);
-  __ StoreU64(r6, MemOperand(scratch));
+  __ StoreU64(r6, __ AsMemOperand(IsolateFieldId::kFastCCallCallerPC));
 
   __ pop(r6);
-  __ LoadIsolateField(scratch, IsolateFieldId::kFastCCallCallerFP);
-  __ StoreU64(r6, MemOperand(scratch));
+  __ StoreU64(r6, __ AsMemOperand(IsolateFieldId::kFastCCallCallerFP));
 
   __ pop(r6);
-  __ Move(scratch, ExternalReference::Create(IsolateAddressId::kCEntryFPAddress,
-                                             masm->isolate()));
-  __ StoreU64(r6, MemOperand(scratch));
+  __ StoreU64(r6, __ AsMemOperand(IsolateFieldId::kCEntryFP));
 
   // Reset the stack to the callee saved registers.
   __ addi(sp, sp, Operand(-EntryFrameConstants::kNextExitFrameFPOffset));
@@ -1037,13 +1016,10 @@ static void Generate_JSEntryTrampolineHelper(MacroAssembler* masm,
     FrameScope scope(masm, StackFrame::INTERNAL);
 
     // Setup the context (we need to use the caller context from the isolate).
-    ExternalReference context_address = ExternalReference::Create(
-        IsolateAddressId::kContextAddress, masm->isolate());
-    __ Move(cp, context_address);
-    __ LoadU64(cp, MemOperand(cp));
+    __ LoadU64(cp, __ AsMemOperand(IsolateFieldId::kContext));
 #ifdef DEBUG
     __ mov(r3, Operand(Context::kNoContext));
-    __ StoreU64(r3, __ ExternalReferenceAsOperand(context_address, no_reg));
+    __ StoreU64(r3, __ AsMemOperand(IsolateFieldId::kContext));
 #endif
 
     // Push the function.
@@ -1240,15 +1216,6 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
                      r0);
   __ AssertFeedbackVector(feedback_vector, r11);
 
-#ifndef V8_ENABLE_LEAPTIERING
-  // Check for an tiering state.
-  Label flags_need_processing;
-  Register flags = r10;
-  {
-    __ LoadFeedbackVectorFlagsAndJumpIfNeedsProcessing(
-        flags, feedback_vector, CodeKind::BASELINE, &flags_need_processing);
-  }
-#endif  // !V8_ENABLE_LEAPTIERING
 
   { ResetFeedbackVectorOsrUrgency(masm, feedback_vector, r11, r0); }
 
@@ -1325,22 +1292,6 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
   __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
   __ Ret();
 
-#ifndef V8_ENABLE_LEAPTIERING
-  __ bind(&flags_need_processing);
-  {
-    ASM_CODE_COMMENT_STRING(masm, "Optimized marker check");
-
-    // Drop the frame created by the baseline call.
-    if (V8_EMBEDDED_CONSTANT_POOL_BOOL) {
-      __ Pop(r0, fp, kConstantPoolRegister);
-    } else {
-      __ Pop(r0, fp);
-    }
-    __ mtlr(r0);
-    __ OptimizeCodeOrTailCallOptimizedCodeSlot(flags, feedback_vector);
-    __ Trap();
-  }
-#endif  // !V8_ENABLE_LEAPTIERING
 
   __ bind(&call_stack_guard);
   {
@@ -1416,16 +1367,6 @@ void Builtins::Generate_InterpreterEntryTrampoline(
   __ LoadFeedbackVector(feedback_vector, closure, r7, &push_stack_frame);
 
 #ifndef V8_JITLESS
-#ifndef V8_ENABLE_LEAPTIERING
-  // If feedback vector is valid, check for optimized code and update invocation
-  // count.
-
-  Register flags = r7;
-  Label flags_need_processing;
-  __ LoadFeedbackVectorFlagsAndJumpIfNeedsProcessing(
-      flags, feedback_vector, CodeKind::INTERPRETED_FUNCTION,
-      &flags_need_processing);
-#endif  // !V8_ENABLE_LEAPTIERING
 
   ResetFeedbackVectorOsrUrgency(masm, feedback_vector, ip, r0);
 
@@ -1590,43 +1531,9 @@ void Builtins::Generate_InterpreterEntryTrampoline(
   __ jmp(&after_stack_check_interrupt);
 
 #ifndef V8_JITLESS
-#ifndef V8_ENABLE_LEAPTIERING
-  __ bind(&flags_need_processing);
-  __ OptimizeCodeOrTailCallOptimizedCodeSlot(flags, feedback_vector);
-#endif  // !V8_ENABLE_LEAPTIERING
 
   __ bind(&is_baseline);
   {
-#ifndef V8_ENABLE_LEAPTIERING
-    // Load the feedback vector from the closure.
-    __ LoadTaggedField(
-        feedback_vector,
-        FieldMemOperand(closure, JSFunction::kFeedbackCellOffset), r0);
-    __ LoadTaggedField(
-        feedback_vector,
-        FieldMemOperand(feedback_vector, FeedbackCell::kValueOffset), r0);
-
-    Label install_baseline_code;
-    // Check if feedback vector is valid. If not, call prepare for baseline to
-    // allocate it.
-    __ LoadTaggedField(
-        ip, FieldMemOperand(feedback_vector, HeapObject::kMapOffset), r0);
-    __ LoadU16(ip, FieldMemOperand(ip, Map::kInstanceTypeOffset));
-    __ CmpS32(ip, Operand(FEEDBACK_VECTOR_TYPE), r0);
-    __ b(ne, &install_baseline_code);
-
-    // Check for an tiering state.
-    __ LoadFeedbackVectorFlagsAndJumpIfNeedsProcessing(
-        flags, feedback_vector, CodeKind::BASELINE, &flags_need_processing);
-
-    // Load the baseline code into the closure.
-    __ mr(r5, kInterpreterBytecodeArrayRegister);
-    static_assert(kJavaScriptCallCodeStartRegister == r5, "ABI mismatch");
-    __ ReplaceClosureCodeWithOptimizedCode(r5, closure, ip, r7);
-    __ JumpCodeObject(r5);
-
-    __ bind(&install_baseline_code);
-#endif  // !V8_ENABLE_LEAPTIERING
     __ GenerateTailCallToReturnedCode(Runtime::kInstallBaselineCode);
   }
 #endif  // !V8_JITLESS
@@ -3611,9 +3518,11 @@ void Builtins::Generate_WasmReject(MacroAssembler* masm) {
 void Builtins::Generate_WasmFXResume(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
   Register target_stack = WasmFXResumeDescriptor::GetRegisterParameter(0);
+  Register arg_buffer = WasmFXResumeDescriptor::GetRegisterParameter(1);
   Label suspend;
   SwitchStacks(masm, ExternalReference::wasm_resume_wasmfx_stack(),
-               target_stack, &suspend, no_reg, {target_stack});
+               target_stack, &suspend, no_reg, {target_stack, arg_buffer});
+  DCHECK(!AreAliased(r4, arg_buffer, target_stack));
   LoadJumpBuffer(masm, target_stack, true, r4);
   __ Trap();
   __ bind(&suspend);
@@ -3625,7 +3534,9 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
   Register tag = WasmFXSuspendDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
+  Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
   Label resume;
+  __ Push(arg_buffer);
   __ Push(cont, kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
@@ -3642,6 +3553,7 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ Move(target_stack, kReturnRegister0);
   cont = kReturnRegister0;
   __ Pop(cont, kContextRegister);
+  __ Pop(arg_buffer);
 
   Label ok;
   __ CmpU64(target_stack, Operand(0), r0);
@@ -3651,9 +3563,11 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
 
   __ bind(&ok);
   DCHECK_EQ(cont, kReturnRegister0);
-  LoadJumpBuffer(masm, target_stack, true, r6);
+  DCHECK(!AreAliased(ip, arg_buffer, target_stack));
+  LoadJumpBuffer(masm, target_stack, true, ip);
   __ Trap();
   __ bind(&resume);
+  __ Move(kReturnRegister0, WasmFXResumeDescriptor::GetRegisterParameter(1));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
   __ Ret();
 }
@@ -4059,10 +3973,7 @@ void SwitchToTheCentralStackIfNeeded(MacroAssembler* masm, Register argc_input,
   // Using r5 & r6 as temporary registers, because they will be rewritten
   // before exiting to native code anyway.
 
-  ER on_central_stack_flag_loc = ER::Create(
-      IsolateAddressId::kIsOnCentralStackFlagAddress, masm->isolate());
-  __ Move(ip, on_central_stack_flag_loc);
-  __ LoadU8(ip, MemOperand(ip));
+  __ LoadU8(ip, __ AsMemOperand(IsolateFieldId::kIsOnCentralStackFlag));
 
   Label do_not_need_to_switch;
   __ CmpU32(ip, Operand(0), r0);
@@ -4238,10 +4149,7 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
   // should have returned the exception sentinel.
   if (v8_flags.debug_code) {
     Label okay;
-    ER exception_address =
-        ER::Create(IsolateAddressId::kExceptionAddress, masm->isolate());
-    __ LoadU64(scratch,
-               __ ExternalReferenceAsOperand(exception_address, no_reg));
+    __ LoadU64(scratch, __ AsMemOperand(IsolateFieldId::kException));
     __ LoadRoot(r0, RootIndex::kTheHoleValue);
     __ CompareTagged(r0, scratch);
     // Cannot use check here as it attempts to generate call into runtime.
@@ -4267,17 +4175,6 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
   // Handling of exception.
   __ bind(&exception_returned);
 
-  ER pending_handler_context_address = ER::Create(
-      IsolateAddressId::kPendingHandlerContextAddress, masm->isolate());
-  ER pending_handler_entrypoint_address = ER::Create(
-      IsolateAddressId::kPendingHandlerEntrypointAddress, masm->isolate());
-  ER pending_handler_constant_pool_address = ER::Create(
-      IsolateAddressId::kPendingHandlerConstantPoolAddress, masm->isolate());
-  ER pending_handler_fp_address =
-      ER::Create(IsolateAddressId::kPendingHandlerFPAddress, masm->isolate());
-  ER pending_handler_sp_address =
-      ER::Create(IsolateAddressId::kPendingHandlerSPAddress, masm->isolate());
-
   // Ask the runtime for help to determine the handler. This will set r3 to
   // contain the current exception, don't clobber it.
   {
@@ -4291,12 +4188,9 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
   }
 
   // Retrieve the handler context, SP and FP.
-  __ Move(cp, pending_handler_context_address);
-  __ LoadU64(cp, MemOperand(cp));
-  __ Move(sp, pending_handler_sp_address);
-  __ LoadU64(sp, MemOperand(sp));
-  __ Move(fp, pending_handler_fp_address);
-  __ LoadU64(fp, MemOperand(fp));
+  __ LoadU64(cp, __ AsMemOperand(IsolateFieldId::kPendingHandlerContext));
+  __ LoadU64(sp, __ AsMemOperand(IsolateFieldId::kPendingHandlerSP));
+  __ LoadU64(fp, __ AsMemOperand(IsolateFieldId::kPendingHandlerFP));
 
   // If the handler is a JS frame, restore the context to the frame. Note that
   // the context will be set to (cp == 0) for non-JS frames.
@@ -4307,21 +4201,16 @@ void Builtins::Generate_CEntry(MacroAssembler* masm, int result_size,
   __ bind(&skip);
 
   // Clear c_entry_fp, like we do in `LeaveExitFrame`.
-  ER c_entry_fp_address =
-      ER::Create(IsolateAddressId::kCEntryFPAddress, masm->isolate());
   __ mov(scratch, Operand::Zero());
-  __ StoreU64(scratch,
-              __ ExternalReferenceAsOperand(c_entry_fp_address, no_reg));
+  __ StoreU64(scratch, __ AsMemOperand(IsolateFieldId::kCEntryFP));
 
   // Compute the handler entry address and jump to it.
   ConstantPoolUnavailableScope constant_pool_unavailable(masm);
-  __ LoadU64(
-      scratch,
-      __ ExternalReferenceAsOperand(pending_handler_entrypoint_address, no_reg),
-      r0);
+  __ LoadU64(scratch,
+             __ AsMemOperand(IsolateFieldId::kPendingHandlerEntrypoint), r0);
   if (V8_EMBEDDED_CONSTANT_POOL_BOOL) {
-    __ Move(kConstantPoolRegister, pending_handler_constant_pool_address);
-    __ LoadU64(kConstantPoolRegister, MemOperand(kConstantPoolRegister));
+    __ LoadU64(kConstantPoolRegister,
+               __ AsMemOperand(IsolateFieldId::kPendingHandlerConstantPool));
   }
   __ Jump(scratch);
 }
@@ -4602,9 +4491,7 @@ void Builtins::Generate_CallApiCallbackImpl(MacroAssembler* masm,
   if (mode == CallApiCallbackMode::kGeneric) {
     __ LoadU64(
         api_function_address,
-        FieldMemOperand(func_templ,
-                        FunctionTemplateInfo::kMaybeRedirectedCallbackOffset),
-        r0);
+        FieldMemOperand(func_templ, FunctionTemplateInfo::kCallbackOffset), r0);
   }
   __ EnterExitFrame(scratch, FC::getExtraSlotsCountFrom<ExitFrameConstants>(),
                     StackFrame::API_CALLBACK_EXIT);
@@ -4664,9 +4551,9 @@ void Builtins::Generate_CallApiGetter(MacroAssembler* masm) {
   static_assert(PCA::kShouldThrowOnErrorIndex == 1);
   static_assert(PCA::kHolderIndex == 2);
   static_assert(PCA::kIsolateIndex == 3);
-  static_assert(PCA::kHolderV2Index == 4);
+  static_assert(PCA::kUnusedIndex == 4);
   static_assert(PCA::kReturnValueIndex == 5);
-  static_assert(PCA::kDataIndex == 6);
+  static_assert(PCA::kCallbackInfoIndex == 6);
   static_assert(PCA::kThisIndex == 7);
   static_assert(PCA::kArgsLength == 8);
 
@@ -4676,9 +4563,9 @@ void Builtins::Generate_CallApiGetter(MacroAssembler* masm) {
   //   sp[1 * kSystemPointerSize]: kShouldThrowOnErrorIndex
   //   sp[2 * kSystemPointerSize]: kHolderIndex
   //   sp[3 * kSystemPointerSize]: kIsolateIndex
-  //   sp[4 * kSystemPointerSize]: kHolderV2Index
+  //   sp[4 * kSystemPointerSize]: kUnusedIndex
   //   sp[5 * kSystemPointerSize]: kReturnValueIndex
-  //   sp[6 * kSystemPointerSize]: kDataIndex
+  //   sp[6 * kSystemPointerSize]: kCallbackInfoIndex
   //   sp[7 * kSystemPointerSize]: kThisIndex / receiver
 
   Register name_arg = kCArgRegs[0];
@@ -4693,12 +4580,10 @@ void Builtins::Generate_CallApiGetter(MacroAssembler* masm) {
 
   DCHECK(!AreAliased(receiver, holder, callback, scratch, smi_zero));
 
-  __ LoadTaggedField(scratch,
-                     FieldMemOperand(callback, AccessorInfo::kDataOffset), r0);
-  __ Push(receiver, scratch);  // kThisIndex, kDataIndex
+  __ Push(receiver, callback);  // kThisIndex, kCallbackInfoIndex
   __ LoadRoot(scratch, RootIndex::kUndefinedValue);
   __ Move(smi_zero, Smi::zero());
-  __ Push(scratch, smi_zero);  // kReturnValueIndex, kHolderV2Index
+  __ Push(scratch, smi_zero);  // kReturnValueIndex, kUnusedIndex
   __ Move(scratch, ER::isolate_address());
   __ Push(scratch, holder);  // kIsolateIndex, kHolderIndex
 
@@ -4708,10 +4593,8 @@ void Builtins::Generate_CallApiGetter(MacroAssembler* masm) {
   __ Push(smi_zero, name_arg);  // should_throw_on_error -> kDontThrow, name
 
   __ RecordComment("Load api_function_address");
-  __ LoadU64(
-      api_function_address,
-      FieldMemOperand(callback, AccessorInfo::kMaybeRedirectedGetterOffset),
-      r0);
+  __ LoadU64(api_function_address,
+             FieldMemOperand(callback, AccessorInfo::kGetterOffset), r0);
 
   FrameScope frame_scope(masm, StackFrame::MANUAL);
   __ EnterExitFrame(scratch, FC::getExtraSlotsCountFrom<ExitFrameConstants>(),
@@ -4734,9 +4617,7 @@ void Builtins::Generate_CallApiGetter(MacroAssembler* masm) {
 #endif
 
   ExternalReference thunk_ref = ER::invoke_accessor_getter_callback();
-  // Pass AccessorInfo to thunk wrapper in case profiler or side-effect
-  // checking is enabled.
-  Register thunk_arg = callback;
+  Register no_thunk_arg = no_reg;
 
   MemOperand return_value_operand = MemOperand(fp, FC::kReturnValueOffset);
   static constexpr int kSlotsToDropOnReturn =
@@ -4745,7 +4626,7 @@ void Builtins::Generate_CallApiGetter(MacroAssembler* masm) {
 
   const bool with_profiling = true;
   CallApiFunctionAndReturn(masm, with_profiling, api_function_address,
-                           thunk_ref, thunk_arg, kSlotsToDropOnReturn,
+                           thunk_ref, no_thunk_arg, kSlotsToDropOnReturn,
                            kUseStackSpaceConstant, return_value_operand);
 }
 
@@ -4778,8 +4659,6 @@ namespace {
 // easily ported.
 void Generate_DeoptimizationEntry(MacroAssembler* masm,
                                   DeoptimizeKind deopt_kind) {
-  Isolate* isolate = masm->isolate();
-
   // Unlike on ARM we don't save all the registers, just the useful ones.
   // For the rest, there are gaps on the stack, so the offsets remain the same.
   const int kNumberOfRegisters = Register::kNumRegisters;
@@ -4807,13 +4686,7 @@ void Generate_DeoptimizationEntry(MacroAssembler* masm,
       __ StoreU64(ToRegister(i), MemOperand(sp, kSystemPointerSize * i));
     }
   }
-  {
-    UseScratchRegisterScope temps(masm);
-    Register scratch = temps.Acquire();
-    __ Move(scratch, ExternalReference::Create(
-                         IsolateAddressId::kCEntryFPAddress, isolate));
-    __ StoreU64(fp, MemOperand(scratch));
-  }
+  __ StoreU64(fp, __ AsMemOperand(IsolateFieldId::kCEntryFP));
   const int kSavedRegistersAreaSize =
       (kNumberOfRegisters * kSystemPointerSize) + kDoubleRegsSize;
 

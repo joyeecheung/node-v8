@@ -15,6 +15,31 @@
 #include "src/wasm/turboshaft-graph-interface.h"
 #include "src/wasm/wasm-engine.h"
 
+namespace v8::internal::compiler::turboshaft {
+struct WasmBodyInliningResult {
+  enum class Type {
+    kSuccessWithValue,  // Inlining succeeded and produced a value.
+    kSuccessVoid,       // Inlining succeeded for a void function (no value).
+    kFailed             // Inlining failed, e.g., because of bailing out due to
+                        // unsupported operations in the inlinee.
+  };
+
+  Type type = Type::kFailed;
+  OptionalV<Any> value = OptionalV<Any>::Nullopt();
+
+  static WasmBodyInliningResult SuccessWithValue(V<Any> result_value) {
+    return {Type::kSuccessWithValue, result_value};
+  }
+  static WasmBodyInliningResult SuccessVoid() {
+    return {Type::kSuccessVoid, OptionalV<Any>::Nullopt()};
+  }
+  static WasmBodyInliningResult Failed() {
+    return {Type::kFailed, OptionalV<Any>::Nullopt()};
+  }
+  bool IsSuccess() const { return type != Type::kFailed; }
+};
+}  // namespace v8::internal::compiler::turboshaft
+
 namespace v8::internal::wasm {
 
 #include "src/compiler/turboshaft/define-assembler-macros.inc"
@@ -63,13 +88,16 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
   };
 
   WasmWrapperTSGraphBuilder(
-      Isolate* isolate, Zone* zone, Assembler& assembler,
-      const CanonicalSig* sig,
+      Zone* zone, Assembler& assembler, const CanonicalSig* sig,
+      bool is_inlining_into_js,
       std::optional<InlinedFunctionData> inlined_function_data = {})
       : WasmGraphBuilderBase<Assembler>(zone, assembler),
-        isolate_(isolate),
+        is_inlining_into_js_(is_inlining_into_js),
         sig_(sig),
-        inlined_function_data_(std::move(inlined_function_data)) {}
+        inlined_function_data_(std::move(inlined_function_data)) {
+    DCHECK_IMPLIES(is_inlining_into_js_, __ data()->isolate());
+    DCHECK_IMPLIES(inlined_function_data_, __ data()->isolate());
+  }
 
   void AbortIfNot(V<Word32> condition, AbortReason abort_reason);
 
@@ -82,11 +110,11 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
 
   V<Smi> BuildChangeInt32ToSmi(V<Word32> value) {
     // With pointer compression, only the lower 32 bits are used.
-    return V<Smi>::Cast(COMPRESS_POINTERS_BOOL
-                            ? __ BitcastWord32ToWord64(__ Word32ShiftLeft(
-                                  value, BuildSmiShiftBitsConstant32()))
-                            : __ Word64ShiftLeft(__ ChangeInt32ToInt64(value),
-                                                 BuildSmiShiftBitsConstant()));
+    return COMPRESS_POINTERS_BOOL ? __ BitcastWord32ToSmi(__ Word32ShiftLeft(
+                                        value, BuildSmiShiftBitsConstant32()))
+                                  : __ BitcastWordPtrToSmi(__ WordPtrShiftLeft(
+                                        __ ChangeInt32ToIntPtr(value),
+                                        BuildSmiShiftBitsConstant()));
   }
 
   V<WordPtr> GetTargetForBuiltinCall(Builtin builtin) {
@@ -198,42 +226,6 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
         input, compiler::AccessBuilder::ForHeapNumberValue());
   }
 
-  OpIndex FromJSFast(OpIndex input, CanonicalValueType type) {
-    switch (type.kind()) {
-      case kI32:
-        return BuildChangeSmiToInt32(input);
-      case kF32: {
-        ScopedVar<Float32> result(this, OpIndex::Invalid());
-        IF (__ IsSmi(input)) {
-          result = __ ChangeInt32ToFloat32(__ UntagSmi(input));
-        } ELSE {
-          result = __ TruncateFloat64ToFloat32(HeapNumberToFloat64(input));
-        }
-        return result;
-      }
-      case kF64: {
-        ScopedVar<Float64> result(this, OpIndex::Invalid());
-        IF (__ IsSmi(input)) {
-          result = __ ChangeInt32ToFloat64(__ UntagSmi(input));
-        } ELSE{
-          result = HeapNumberToFloat64(input);
-        }
-        return result;
-      }
-      case kRef:
-      case kRefNull:
-      case kI64:
-      case kS128:
-      case kI8:
-      case kI16:
-      case kF16:
-      case kTop:
-      case kBottom:
-      case kVoid:
-        UNREACHABLE();
-    }
-  }
-
   OpIndex LoadInstanceType(V<Map> map) {
     return __ Load(map, LoadOp::Kind::TaggedBase().Immutable(),
                    MemoryRepresentation::Uint16(), Map::kInstanceTypeOffset);
@@ -243,11 +235,15 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
                            CanonicalValueType type) {
     auto done = __ NewBlock();
     auto type_error = __ NewBlock();
-    ScopedVar<Object> result(this, LOAD_ROOT(WasmNull));
+    ScopedVar<Object> result(this,
+                             __ template LoadRootWasm<RootIndex::kWasmNull>());
     __ GotoIf(__ IsSmi(input), type_error, BranchHint::kFalse);
     if (type.is_nullable()) {
       auto not_null = __ NewBlock();
-      __ GotoIfNot(__ TaggedEqual(input, LOAD_ROOT(NullValue)), not_null);
+      __ GotoIfNot(
+          __ TaggedEqual(input,
+                         __ template LoadRootWasm<RootIndex::kNullValue>()),
+          not_null);
       __ Goto(done);
       __ Bind(not_null);
     }
@@ -266,20 +262,70 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
     return result;
   }
 
+  V<Float32> BuildChangeTaggedToFloat32(
+      OpIndex value, OpIndex context,
+      compiler::turboshaft::OptionalOpIndex frame_state) {
+    ScopedVar<Float32> result(this, OpIndex::Invalid());
+    // The builtin below does handle both the Smi and HeapNumber case as
+    // well, but it's good to have a fast path that doesn't require a call.
+    IF (__ IsSmi(value)) {
+      // TODO(dlehmann,wasm-runtime): If `ChangeInt32ToFloat32(x)` is exactly
+      // equivalent to `TruncateFloat64ToFloat32(ChangeInt32ToFloat64(x))`, we
+      // could `TruncateFloat64ToFloat32(BuildChangeTaggedToFloat64(x))` and
+      // get rid of this separate function, but I am not 100% sure whether that
+      // is a valid optimization so we conservatively keep it.
+      result = __ ChangeInt32ToFloat32(__ UntagSmi(value));
+    } ELSE {
+      V<Map> map = LoadMap(value);
+      // TODO(thibaudm): Handle map packing.
+      IF (LIKELY(__ TaggedEqual(
+              __ template LoadRootWasm<RootIndex::kHeapNumberMap>(), map))) {
+        result = __ TruncateFloat64ToFloat32(HeapNumberToFloat64(value));
+      } ELSE {
+        result = __ TruncateFloat64ToFloat32(
+            frame_state.valid()
+                ? CallBuiltin<WasmTaggedToFloat64Descriptor>(
+                      Builtin::kWasmTaggedToFloat64, frame_state.value(),
+                      Operator::kNoProperties, value, context)
+                : CallBuiltin<WasmTaggedToFloat64Descriptor>(
+                      Builtin::kWasmTaggedToFloat64, Operator::kNoProperties,
+                      value, context));
+        // The source position here is needed for asm.js, see the comment on the
+        // source position of the call to JavaScript in the wasm-to-js wrapper.
+        __ output_graph().source_positions()[result] = SourcePosition(1);
+      }
+    }
+    return result;
+  }
+
   V<Float64> BuildChangeTaggedToFloat64(
       OpIndex value, OpIndex context,
       compiler::turboshaft::OptionalOpIndex frame_state) {
-    OpIndex call = frame_state.valid()
-                       ? CallBuiltin<WasmTaggedToFloat64Descriptor>(
-                             Builtin::kWasmTaggedToFloat64, frame_state.value(),
-                             Operator::kNoProperties, value, context)
-                       : CallBuiltin<WasmTaggedToFloat64Descriptor>(
-                             Builtin::kWasmTaggedToFloat64,
-                             Operator::kNoProperties, value, context);
-    // The source position here is needed for asm.js, see the comment on the
-    // source position of the call to JavaScript in the wasm-to-js wrapper.
-    __ output_graph().source_positions()[call] = SourcePosition(1);
-    return call;
+    ScopedVar<Float64> result(this, OpIndex::Invalid());
+    // The builtin below does handle both the Smi and HeapNumber case as
+    // well, but it's good to have a fast path that doesn't require a call.
+    IF (__ IsSmi(value)) {
+      result = __ ChangeInt32ToFloat64(__ UntagSmi(value));
+    } ELSE {
+      V<Map> map = LoadMap(value);
+      // TODO(thibaudm): Handle map packing.
+      IF (LIKELY(__ TaggedEqual(
+              __ template LoadRootWasm<RootIndex::kHeapNumberMap>(), map))) {
+        result = HeapNumberToFloat64(value);
+      } ELSE {
+        result = frame_state.valid()
+                     ? CallBuiltin<WasmTaggedToFloat64Descriptor>(
+                           Builtin::kWasmTaggedToFloat64, frame_state.value(),
+                           Operator::kNoProperties, value, context)
+                     : CallBuiltin<WasmTaggedToFloat64Descriptor>(
+                           Builtin::kWasmTaggedToFloat64,
+                           Operator::kNoProperties, value, context);
+        // The source position here is needed for asm.js, see the comment on the
+        // source position of the call to JavaScript in the wasm-to-js wrapper.
+        __ output_graph().source_positions()[result] = SourcePosition(1);
+      }
+    }
+    return result;
   }
 
   OpIndex BuildChangeTaggedToInt32(
@@ -288,21 +334,19 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
     // We expect most integers at runtime to be Smis, so it is important for
     // wrapper performance that Smi conversion be inlined.
     ScopedVar<Word32> result(this, OpIndex::Invalid());
-    IF (__ IsSmi(value)) {
+    IF (LIKELY(__ IsSmi(value))) {
       result = BuildChangeSmiToInt32(value);
     } ELSE{
-      OpIndex call =
-          frame_state.valid()
-              ? CallBuiltin<WasmTaggedNonSmiToInt32Descriptor>(
-                    Builtin::kWasmTaggedNonSmiToInt32, frame_state.value(),
-                    Operator::kNoProperties, value, context)
-              : CallBuiltin<WasmTaggedNonSmiToInt32Descriptor>(
-                    Builtin::kWasmTaggedNonSmiToInt32, Operator::kNoProperties,
-                    value, context);
-      result = call;
+      result = frame_state.valid()
+                   ? CallBuiltin<WasmTaggedNonSmiToInt32Descriptor>(
+                         Builtin::kWasmTaggedNonSmiToInt32, frame_state.value(),
+                         Operator::kNoProperties, value, context)
+                   : CallBuiltin<WasmTaggedNonSmiToInt32Descriptor>(
+                         Builtin::kWasmTaggedNonSmiToInt32,
+                         Operator::kNoProperties, value, context);
       // The source position here is needed for asm.js, see the comment on the
       // source position of the call to JavaScript in the wasm-to-js wrapper.
-      __ output_graph().source_positions()[call] = SourcePosition(1);
+      __ output_graph().source_positions()[result] = SourcePosition(1);
     }
     return result;
   }
@@ -350,8 +394,7 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
           return BuildChangeBigIntToInt64(input, context, frame_state);
 #endif
         case NumericKind::kF32:
-          return __ TruncateFloat64ToFloat32(
-              BuildChangeTaggedToFloat64(input, context, frame_state));
+          return BuildChangeTaggedToFloat32(input, context, frame_state);
         case NumericKind::kF64:
           return BuildChangeTaggedToFloat64(input, context, frame_state);
         case NumericKind::kS128:
@@ -366,7 +409,9 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
         // TODO(14034): Add more fast paths?
         case GenericKind::kExtern: {
           if (type.is_non_nullable()) {
-            IF (UNLIKELY(__ TaggedEqual(input, LOAD_ROOT(NullValue)))) {
+            IF (UNLIKELY(__ TaggedEqual(
+                    input,
+                    __ template LoadRootWasm<RootIndex::kNullValue>()))) {
               __ WasmCallRuntime(__ phase_zone(),
                                  Runtime::kWasmThrowJSTypeError, {}, context);
               __ Unreachable();
@@ -438,31 +483,6 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
                               inputs, context);
   }
 
-  bool QualifiesForFastTransform() {
-    const int wasm_count = static_cast<int>(sig_->parameter_count());
-    for (int i = 0; i < wasm_count; ++i) {
-      CanonicalValueType type = sig_->GetParam(i);
-      switch (type.kind()) {
-        case kRef:
-        case kRefNull:
-        case kI64:
-        case kS128:
-        case kI8:
-        case kI16:
-        case kF16:
-        case kTop:
-        case kBottom:
-        case kVoid:
-          return false;
-        case kI32:
-        case kF32:
-        case kF64:
-          break;
-      }
-    }
-    return true;
-  }
-
 #ifdef V8_MAP_PACKING
   V<Map> UnpackMapWord(OpIndex map_word) {
     map_word = __ BitcastTaggedToWordPtrForTagAndSmiBits(map_word);
@@ -483,40 +503,6 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
 #else
     return map_word;
 #endif
-  }
-
-  void CanTransformFast(OpIndex input, CanonicalValueType type,
-                        TSBlock* slow_path) {
-    switch (type.kind()) {
-      case kI32: {
-        __ GotoIfNot(LIKELY(__ IsSmi(input)), slow_path);
-        return;
-      }
-      case kF32:
-      case kF64: {
-        TSBlock* done = __ NewBlock();
-        __ GotoIf(__ IsSmi(input), done);
-        V<Map> map = LoadMap(input);
-        V<Map> heap_number_map = LOAD_ROOT(HeapNumberMap);
-        // TODO(thibaudm): Handle map packing.
-        V<Word32> is_heap_number = __ TaggedEqual(heap_number_map, map);
-        __ GotoIf(LIKELY(is_heap_number), done);
-        __ Goto(slow_path);
-        __ Bind(done);
-        return;
-      }
-      case kRef:
-      case kRefNull:
-      case kI64:
-      case kS128:
-      case kI8:
-      case kI16:
-      case kF16:
-      case kTop:
-      case kBottom:
-      case kVoid:
-        UNREACHABLE();
-    }
   }
 
   // Must be called in the first block to emit the Parameter ops.
@@ -600,9 +586,9 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
         this->GetBuiltinPointerTarget(Builtin::kPerformPromiseThen);
     auto* then_call_desc =
         GetBuiltinCallDescriptor(Builtin::kPerformPromiseThen, __ graph_zone());
-    base::SmallVector<OpIndex, 16> args{promise, on_fulfilled, on_rejected,
-                                        LOAD_ROOT(UndefinedValue),
-                                        native_context};
+    base::SmallVector<OpIndex, 16> args{
+        promise, on_fulfilled, on_rejected,
+        __ template LoadRootWasm<RootIndex::kUndefinedValue>(), native_context};
     __ Call(promise_then, OpIndex::Invalid(), base::VectorOf(args),
             then_call_desc);
 
@@ -689,7 +675,7 @@ class WasmWrapperTSGraphBuilder : public WasmGraphBuilderBase<Assembler> {
       OptionalV<FrameState> frame_state,
       compiler::LazyDeoptOnThrow lazy_deopt_on_throw);
 
-  Isolate* isolate_;  // Only available when inlining the wrapper into JS.
+  bool is_inlining_into_js_;
   const CanonicalSig* const sig_;
   std::optional<InlinedFunctionData> inlined_function_data_;
 };
